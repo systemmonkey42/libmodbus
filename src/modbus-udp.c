@@ -165,6 +165,9 @@ static int _modbus_udp_send_msg_pre(uint8_t *req, int req_length)
 
 static ssize_t _modbus_udp_send(modbus_t *ctx, const uint8_t *req, int req_length)
 {
+    modbus_udp_t *ctx_udp = ctx->backend_data;
+    // 记录当前请求的 TID
+    ctx_udp->expected_t_id = (req[0] << 8) | req[1];
     /* MSG_NOSIGNAL
        Requests not to send SIGPIPE on errors on stream oriented
        sockets when the other end breaks the connection.  The EPIPE
@@ -177,31 +180,86 @@ static int _modbus_udp_receive(modbus_t *ctx, uint8_t *req) {
 }
 
 static ssize_t _modbus_udp_recv(modbus_t *ctx, uint8_t *rsp, int rsp_length) {
-	// Do some input buffer management.
-	modbus_udp_t *ctx_udp = ctx->backend_data;
-	if( ctx_udp->_u ) {
-		int len = ctx_udp->_u > rsp_length ? rsp_length : ctx_udp->_u;
-		memcpy(rsp, ctx_udp->buffer, (size_t) len);
-		ctx_udp->_u -= len;
-		return len;
-	} else {
-		if( rsp_length > MODBUS_UDP_MAX_ADU_LENGTH )
-			rsp_length = MODBUS_UDP_MAX_ADU_LENGTH;
-
-		int b;
-		ssize_t rc = ioctl(ctx->s,FIONREAD, &b);
-		if( !rc ) {
-			rc = recv(ctx->s, (char *)ctx_udp->buffer, (size_t)b, 0);
-			if(rc > 0 ) {
-				ssize_t len = rc > rsp_length ? rsp_length: rc;
-				memcpy(rsp, ctx_udp->buffer, (size_t) len);
-				ctx_udp->_u = (int)(rc - len);
-				memmove(ctx_udp->buffer,ctx_udp->buffer+len,(size_t)ctx_udp->_u);
-				return len;
-			}
-		}
-	}
-	return -1;
+    modbus_udp_t *ctx_udp = ctx->backend_data;
+    
+    // 先处理内部缓冲区（不完整数据报的续读）
+    if (ctx_udp->_u) {
+        int len = ctx_udp->_u > rsp_length ? rsp_length : ctx_udp->_u;
+        memcpy(rsp, ctx_udp->buffer, (size_t)len);
+        ctx_udp->_u -= len;
+        memmove(ctx_udp->buffer, ctx_udp->buffer + len, (size_t)ctx_udp->_u);
+        return len;
+    }
+    
+    struct timeval deadline;
+    gettimeofday(&deadline, NULL);
+    deadline.tv_sec  += ctx->response_timeout.tv_sec;
+    deadline.tv_usec += ctx->response_timeout.tv_usec;
+    if (deadline.tv_usec >= 1000000) {
+        deadline.tv_sec  += 1;
+        deadline.tv_usec -= 1000000;
+    }
+    
+    for (;;) {
+        // 用 select 等待 socket 可读，剩余超时时间
+        struct timeval now, remain;
+        gettimeofday(&now, NULL);
+        remain.tv_sec  = deadline.tv_sec  - now.tv_sec;
+        remain.tv_usec = deadline.tv_usec - now.tv_usec;
+        if (remain.tv_usec < 0) {
+            remain.tv_sec  -= 1;
+            remain.tv_usec += 1000000;
+        }
+        if (remain.tv_sec < 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        
+        fd_set rset;
+        FD_ZERO(&rset);
+        FD_SET(ctx->s, &rset);
+        int s_rc = select(ctx->s + 1, &rset, NULL, NULL, &remain);
+        if (s_rc == -1) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (s_rc == 0) {
+            // 超时
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        
+        // socket 可读，读一个数据报
+        uint8_t buf[MODBUS_UDP_MAX_ADU_LENGTH];
+        ssize_t rc = recv(ctx->s, (char *)buf, sizeof(buf), 0);
+        if (rc == -1) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+                continue;   // 继续等
+            }
+            return -1;
+        }
+        if (rc < 2) {
+            continue;   // 太短，丢弃
+        }
+        
+        uint16_t recv_tid = (buf[0] << 8) | buf[1];
+        if (recv_tid != ctx_udp->expected_t_id) {
+            if (ctx->debug) {
+                fprintf(stderr, "Discarding stale UDP response TID=0x%X (expected 0x%X)\n",
+                        recv_tid, ctx_udp->expected_t_id);
+            }
+            continue;   // 丢弃，继续等
+        }
+        
+        // TID 匹配，返回
+        ssize_t len = rc > rsp_length ? rsp_length : rc;
+        memcpy(rsp, buf, (size_t)len);
+        if (rc > len) {
+            ctx_udp->_u = (int)(rc - len);
+            memcpy(ctx_udp->buffer, buf + len, (size_t)ctx_udp->_u);
+        }
+        return len;
+    }
 }
 
 static int _modbus_udp_check_integrity(modbus_t *ctx, uint8_t *msg, const int msg_length)
@@ -450,7 +508,7 @@ int modbus_udp_listen(modbus_t *ctx, int nb_connection)
     }
 #endif
 
-    flags = SOCK_STREAM;
+    flags = SOCK_DGRAM;
 
 #ifdef SOCK_CLOEXEC
     flags |= SOCK_CLOEXEC;
